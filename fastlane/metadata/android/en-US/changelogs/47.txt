@@ -1,0 +1,1 @@
+Fixed: if you started swiping up to go home and then changed your mind, PIM could lose track of the restricted app you were in, hiding the timer and letting the session run past its limit.

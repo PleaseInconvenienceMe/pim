@@ -23,8 +23,8 @@ android {
         applicationId = "com.pleaseinconvenienceme.pim"
         minSdk = 26
         targetSdk = 36
-        versionCode = 46
-        versionName = "1.8.5"
+        versionCode = 47
+        versionName = "1.8.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -59,6 +59,12 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+    dependenciesInfo {
+        // Keep Google's encrypted dependency report out of APKs: F-Droid can't inspect it and
+        // it breaks reproducible builds. Play bundles keep it for Play Console's SDK checks.
+        includeInApk = false
+        includeInBundle = true
     }
 
     flavorDimensions += "distribution"

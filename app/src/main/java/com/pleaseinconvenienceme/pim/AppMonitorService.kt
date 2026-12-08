@@ -92,6 +92,12 @@ class AppMonitorService : Service() {
         // How long a pass-through mark stays valid. After this, treat the app as fresh.
         private const val PASS_THROUGH_TTL_MS = 3_000L
         private const val DEDUP_INTERVAL_MS = 5_000L
+        // Cancelled home/recents swipe: the launcher resumes, then pauses again, and the app
+        // underneath never paused, so it gets no new RESUMED event. Once the launcher has been
+        // paused this long with nothing else coming to the front, we treat the user as back in
+        // the app they swiped from. The wait lets a real switch (tapping an app in recents),
+        // whose RESUMED event can be reported slightly late, win instead.
+        private const val CANCELLED_SWIPE_RESTORE_MS = 1_000L
         private const val COLD_OPEN_THRESHOLD_MS = 4 * 60 * 60 * 1000L // 4 hours
     }
 
@@ -141,6 +147,31 @@ class AppMonitorService : Service() {
     private var currentForegroundFromLauncher: Boolean = true
     // Cached set of home-launcher package names (resolved once from the HOME intent).
     private var homePackages: Set<String>? = null
+
+    // Cancelled-swipe recovery (see CANCELLED_SWIPE_RESTORE_MS). When a deliberate origin
+    // (launcher, system UI) comes to the front, remember the app it covered. If that origin
+    // later pauses while the covered app never paused, the user never really left the app.
+    private data class LeftBehindApp(
+        val appName: String,
+        val packageName: String,
+        val className: String,
+        val since: Long,
+        val fromLauncher: Boolean,
+    )
+    private var leftBehindApp: LeftBehindApp? = null
+    private var leftBehindAppPaused = false
+    // Whether the current (non-origin) foreground app has paused since it last resumed. On a
+    // normal trip home the app's PAUSED usually comes before the launcher's RESUMED, so the
+    // snapshot above must inherit this rather than assume the app is still running.
+    private var currentForegroundPaused = false
+    // Timestamp of the current deliberate origin's PAUSED event, or 0 if it hasn't paused.
+    private var originPausedAt: Long = 0L
+
+    private fun clearCancelledSwipeState() {
+        leftBehindApp = null
+        leftBehindAppPaused = false
+        originPausedAt = 0L
+    }
 
     // Pass-through tracking: if a restricted app appeared briefly then left (e.g. a browser
     // opening a Maps link), we record it here so we don't incorrectly trigger on it.
@@ -437,6 +468,8 @@ class AppMonitorService : Service() {
                 currentForegroundClassName = null
                 currentForegroundSince = 0
                 lastProcessedEventTime = 0L
+                currentForegroundPaused = false
+                clearCancelledSwipeState()
             }
             isMonitoring = true
             startMonitoring()
@@ -500,6 +533,20 @@ class AppMonitorService : Service() {
             if (event.timeStamp <= lastProcessedEventTime) continue
             if (event.timeStamp > maxEventTime) maxEventTime = event.timeStamp
 
+            if (event.eventType == UsageEvents.Event.MOVE_TO_BACKGROUND) {
+                val pausedPackage = event.packageName
+                // The covered app paused: the user really left it, so no restore.
+                if (pausedPackage == leftBehindApp?.packageName) leftBehindAppPaused = true
+                if (pausedPackage == currentForegroundPackage && !isDeliberateOrigin(pausedPackage)) {
+                    currentForegroundPaused = true
+                }
+                // The launcher/system UI we think is in front just paused.
+                if (pausedPackage == currentForegroundPackage && isDeliberateOrigin(pausedPackage)) {
+                    originPausedAt = event.timeStamp
+                }
+                continue
+            }
+
             if (event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
                 val packageName = event.packageName
 
@@ -508,7 +555,24 @@ class AppMonitorService : Service() {
                 // the current foreground is also what lets the next app-open see it was reached
                 // from a deliberate origin (see currentForegroundFromLauncher).
                 if (isDeliberateOrigin(packageName)) {
+                    // Any origin resuming means it's in front again, not paused.
+                    originPausedAt = 0L
                     if (packageName != currentForegroundPackage) {
+                        // Remember the real app this origin covers, in case the swipe is
+                        // cancelled. Moving between origins (launcher -> system UI) keeps
+                        // the app already remembered.
+                        val coveredName = currentForegroundAppName
+                        val coveredPackage = currentForegroundPackage
+                        if (coveredName != null && coveredPackage != null && !isDeliberateOrigin(coveredPackage)) {
+                            leftBehindApp = LeftBehindApp(
+                                appName = coveredName,
+                                packageName = coveredPackage,
+                                className = currentForegroundClassName ?: "",
+                                since = currentForegroundSince,
+                                fromLauncher = currentForegroundFromLauncher,
+                            )
+                            leftBehindAppPaused = currentForegroundPaused
+                        }
                         currentForegroundAppName?.let { oldApp ->
                             if (restrictedApps.contains(oldApp)) hideOverlay()
                         }
@@ -519,6 +583,10 @@ class AppMonitorService : Service() {
                     }
                     continue
                 }
+
+                // Some other activity came to the front, so this is a real switch, not a
+                // cancelled swipe (including the covered app resuming normally).
+                clearCancelledSwipeState()
 
                 // Ignore background system processes (no launcher icon) — these briefly
                 // appear in UsageStats but are not user-navigated apps (e.g. Play Services)
@@ -568,11 +636,34 @@ class AppMonitorService : Service() {
                 currentForegroundAppName = appName
                 currentForegroundPackage = packageName
                 currentForegroundClassName = event.className ?: ""
+                currentForegroundPaused = false
             }
         }
 
         lastCheckedTime = currentTime
         lastProcessedEventTime = maxEventTime
+
+        // Cancelled home/recents swipe: the launcher (or system UI) we think is in front has
+        // paused, nothing else has come to the front since, and the app it covered never
+        // paused. The user is still in that app; without this, PIM would think they're on the
+        // home screen until the app's next RESUMED (e.g. a screen off/on), with no timer and
+        // no challenge in between. Restore it exactly as it was: same start time and origin,
+        // so an expired session is challenged right away.
+        val covered = leftBehindApp
+        val frontPackage = currentForegroundPackage
+        if (covered != null && !leftBehindAppPaused && originPausedAt > 0 &&
+            frontPackage != null && isDeliberateOrigin(frontPackage) &&
+            currentTime - originPausedAt >= CANCELLED_SWIPE_RESTORE_MS &&
+            coveredAppNeverLeft(usageStatsManager, covered.packageName, currentForegroundSince, currentTime)) {
+            MonitorEventLog.log(this, "fg-restore $frontPackage -> ${covered.appName} (swipe cancelled, app never paused)")
+            currentForegroundAppName = covered.appName
+            currentForegroundPackage = covered.packageName
+            currentForegroundClassName = covered.className
+            currentForegroundSince = covered.since
+            currentForegroundFromLauncher = covered.fromLauncher
+            currentForegroundPaused = false
+            clearCancelledSwipeState()
+        }
 
         // Now check: is the current foreground app restricted and without a valid session?
         val appName = currentForegroundAppName ?: return
@@ -677,6 +768,44 @@ class AppMonitorService : Service() {
             val noAnim = android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
             startActivity(intent, noAnim)
         }
+    }
+
+    /**
+     * Final check before a cancelled-swipe restore. The per-poll tracking skips any event at or
+     * before the newest one already processed, so a pause reported a little late could be
+     * missed, and restoring then would put the user "in" an app while they're on the home
+     * screen. Re-read the raw events instead: the covered app must not have paused since it last
+     * resumed, and no other real app may have come to the front since the origin did.
+     * [originSince] is when the launcher/system UI came to the front.
+     */
+    private fun coveredAppNeverLeft(
+        usm: UsageStatsManager,
+        coveredPackage: String,
+        originSince: Long,
+        now: Long,
+    ): Boolean {
+        // Start a little before the origin came up: on a normal trip home the app's pause can
+        // be stamped just before the launcher's resume.
+        val events = try {
+            usm.queryEvents(originSince - 5_000L, now)
+        } catch (_: Exception) {
+            return false
+        }
+        val ev = UsageEvents.Event()
+        var coveredRunning = true
+        while (events.hasNextEvent()) {
+            events.getNextEvent(ev)
+            val pkg = ev.packageName ?: continue
+            when (ev.eventType) {
+                UsageEvents.Event.MOVE_TO_BACKGROUND ->
+                    if (pkg == coveredPackage) coveredRunning = false
+                UsageEvents.Event.MOVE_TO_FOREGROUND -> when {
+                    pkg == coveredPackage -> coveredRunning = true
+                    ev.timeStamp >= originSince && !isDeliberateOrigin(pkg) -> return false
+                }
+            }
+        }
+        return coveredRunning
     }
 
     // Packages that count as a "deliberate origin": the home launcher(s), the recents/overview
