@@ -1,0 +1,1 @@
+Fixed: on Android 17, the challenge could be blocked from opening, so a restricted app opened without one. PIM now gets past this, and covers the app if a challenge is ever blocked again. PIM also starts again by itself after an update.

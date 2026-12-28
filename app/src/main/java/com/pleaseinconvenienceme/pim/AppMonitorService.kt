@@ -183,6 +183,9 @@ class AppMonitorService : Service() {
 
     // Overlay timer — all overlay state is managed on the main thread via mainHandler
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val challengeLauncher by lazy { ChallengeLauncher(this, mainHandler) }
+    // The restricted app the latest poll found in front without a valid session, or null.
+    private var packageNeedingChallenge: String? = null
     private var windowManager: WindowManager? = null
     // These are only read/written inside mainHandler posts:
     private var overlayView: View? = null
@@ -490,6 +493,7 @@ class AppMonitorService : Service() {
             override fun run() {
                 try {
                     checkForegroundApp()
+                    challengeLauncher.update(packageNeedingChallenge)
                 } catch (e: Exception) {
                     // Fix 1: Log exceptions so they appear in logcat for diagnosis
                     android.util.Log.e("PIM", "checkForegroundApp error", e)
@@ -504,6 +508,7 @@ class AppMonitorService : Service() {
     private fun checkForegroundApp() {
         // Fix 2: Update heartbeat so showOverlay can detect if polling has stalled
         lastPollTimestamp = System.currentTimeMillis()
+        packageNeedingChallenge = null
         val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val currentTime = System.currentTimeMillis()
 
@@ -720,6 +725,9 @@ class AppMonitorService : Service() {
             else recentPassThroughs.remove(appName) // TTL expired — treat as a fresh open
         }
 
+        // Everything that lets the user in returned above, so this app needs a challenge.
+        packageNeedingChallenge = packageName
+
         // Decide: soft entry (cold open) vs task (session just expired)
         // If no session ever, or expired longer ago than the session duration → soft entry
         // If expired recently (user was actively using it) → task
@@ -740,8 +748,7 @@ class AppMonitorService : Service() {
                 putExtra("IS_CONTINUATION", false)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val noAnim = android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
-            startActivity(intent, noAnim)
+            challengeLauncher.launch(intent, appName, packageName)
         } else {
             // Session just expired — log usage then show the task
             if (SoftEntryActivity.isActive.get()) return
@@ -765,8 +772,7 @@ class AppMonitorService : Service() {
                 putExtra("IS_CONTINUATION", currentForegroundSince > 0 && rawSessionEnd > currentForegroundSince)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val noAnim = android.app.ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
-            startActivity(intent, noAnim)
+            challengeLauncher.launch(intent, appName, packageName)
         }
     }
 
@@ -895,6 +901,7 @@ class AppMonitorService : Service() {
         isMonitoring = false
         mainHandler.removeCallbacks(pollingWatchdog)
         hideOverlayNow()
+        challengeLauncher.shutDown()
         handlerThread?.quitSafely()
         handlerThread = null
         handler = null

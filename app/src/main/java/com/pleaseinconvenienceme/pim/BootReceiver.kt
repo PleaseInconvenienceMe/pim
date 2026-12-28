@@ -8,6 +8,9 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED,
+            // Updating PIM stops the service; without this, nothing is restricted until the next
+            // watchdog or until the user opens PIM.
+            Intent.ACTION_MY_PACKAGE_REPLACED,
             "com.pleaseinconvenienceme.pim.WATCHDOG" -> {
                 val prefs = context.getSharedPreferences(PrefsKeys.SETTINGS, Context.MODE_PRIVATE)
                 val restrictedApps = prefs.getStringSet(PrefsKeys.RESTRICTED_APPS, emptySet()) ?: emptySet()
